@@ -48,6 +48,7 @@ window.__ModuleLoader__.load({
       collapse: '折叠', expand: '展开快捷条', drag: '拖动（双击复位）', resetPosition: '重置位置',
       dragHint: '按住左侧的拖动手柄可以把快捷栏拖到窗口任意位置；双击手柄或点“重置位置”回到输入框旁。',
       collapseHint: '折叠后快捷栏只保留一个小按钮，点击它即可重新展开。',
+      skip: '跳过此条', groupFilter: '显示分组', allGroups: '全部', runInOther: '另一会话',
     }
 
     const en = {
@@ -85,6 +86,7 @@ window.__ModuleLoader__.load({
       collapse: 'Collapse', expand: 'Expand quick bar', drag: 'Drag (double-click to reset)', resetPosition: 'Reset position',
       dragHint: 'Drag the handle on the left to move the bar anywhere in the window; double-click the handle or click Reset position to dock it back.',
       collapseHint: 'When collapsed the bar shrinks to a small button; click it to expand again.',
+      skip: 'Skip this task', groupFilter: 'Group filter', allGroups: 'All groups', runInOther: 'other chat',
     }
 
     /* ------------------------------------------------------------ data model */
@@ -121,16 +123,18 @@ window.__ModuleLoader__.load({
         version: 1,
         snippets,
         batches: [],
-        settings: { placement: 'dock', density: 'comfy', showLabels: true, maxVisible: 8, confirmSend: false, sendMode: 'queue', activeBatchId: null, collapsed: false, drag: null },
+        settings: { placement: 'dock', density: 'comfy', showLabels: true, maxVisible: 8, confirmSend: false, sendMode: 'queue', activeBatchId: null, collapsed: false, drag: null, groupFilter: 'all' },
+        run: null,
       }
     }
 
     function normalizeSettings(raw) {
-      const base = { placement: 'dock', density: 'comfy', showLabels: true, maxVisible: 8, confirmSend: false, sendMode: 'queue', activeBatchId: null, collapsed: false, drag: null }
+      const base = { placement: 'dock', density: 'comfy', showLabels: true, maxVisible: 8, confirmSend: false, sendMode: 'queue', activeBatchId: null, collapsed: false, drag: null, groupFilter: 'all' }
       const s = Object.assign(base, raw && typeof raw === 'object' ? raw : {})
       if (s.placement !== 'dock' && s.placement !== 'bottom' && s.placement !== 'right') s.placement = 'dock'
       if (s.density !== 'comfy' && s.density !== 'compact') s.density = 'comfy'
       if (s.sendMode !== 'queue' && s.sendMode !== 'steer') s.sendMode = 'queue'
+      if (typeof s.groupFilter !== 'string' || !s.groupFilter) s.groupFilter = 'all'
       const n = Number(s.maxVisible)
       s.maxVisible = Number.isFinite(n) ? Math.min(30, Math.max(1, Math.round(n))) : 8
       s.showLabels = s.showLabels !== false
@@ -178,6 +182,26 @@ window.__ModuleLoader__.load({
       }
     }
 
+    function normalizeRun(raw) {
+      if (!raw || typeof raw !== 'object') return null
+      if (typeof raw.sessionId !== 'string' || !raw.sessionId) return null
+      if (typeof raw.batchId !== 'string' || !raw.batchId) return null
+      const statuses = ['running', 'paused', 'error', 'completed']
+      let status = statuses.indexOf(raw.status) >= 0 ? raw.status : 'paused'
+      /* A queue that was mid-run when the page closed resumes in the paused state. */
+      if (status === 'running') status = 'paused'
+      const idx = Number(raw.index)
+      const total = Number(raw.total)
+      return {
+        sessionId: raw.sessionId,
+        batchId: raw.batchId,
+        index: Number.isFinite(idx) ? Math.max(0, Math.round(idx)) : 0,
+        total: Number.isFinite(total) ? Math.max(0, Math.round(total)) : 0,
+        status,
+        error: status === 'error' && typeof raw.error === 'string' ? raw.error : null,
+      }
+    }
+
     function normalizeData(raw) {
       const base = defaultData()
       if (!raw || typeof raw !== 'object') return base
@@ -186,7 +210,15 @@ window.__ModuleLoader__.load({
         snippets: Array.isArray(raw.snippets) ? raw.snippets.map(normalizeSnippet).filter(Boolean) : base.snippets,
         batches: Array.isArray(raw.batches) ? raw.batches.map(normalizeBatch).filter(Boolean) : base.batches,
         settings: normalizeSettings(raw.settings),
+        run: normalizeRun(raw.run),
       }
+    }
+
+    function scopedSnippets(data) {
+      const filter = data.settings ? data.settings.groupFilter : 'all'
+      if (!filter || filter === 'all') return data.snippets
+      if (!data.snippets.some((s) => s.group === filter)) return data.snippets
+      return data.snippets.filter((s) => s.group === filter)
     }
 
     /* ----------------------------------------------------------------- store */
@@ -217,6 +249,8 @@ window.__ModuleLoader__.load({
     let loadStarted = false
     let runnerToken = 0
     let saveTimer = null
+    let saveSeq = 0
+    let syncChannel = null
 
     function openModal(tab) { store.set({ modal: { tab: tab || 'snippets' } }) }
     function closeModal() { store.set({ modal: null }) }
@@ -226,12 +260,37 @@ window.__ModuleLoader__.load({
         .then((res) => res.json())
         .then((payload) => {
           if (!payload || payload.ok !== true) throw new Error((payload && payload.error) || 'load failed')
-          store.set({ data: normalizeData(payload.state), loaded: true, error: null })
+          const data = normalizeData(payload.state)
+          store.set({ data, run: data.run, loaded: true, error: null })
         })
         .catch((err) => {
           console.error('[quick-send] load failed', err)
-          store.set({ data: normalizeData(null), loaded: true, error: String((err && err.message) || err) })
+          store.set({ data: normalizeData(null), run: null, loaded: true, error: String((err && err.message) || err) })
         })
+    }
+
+    function initSync() {
+      try {
+        if (typeof BroadcastChannel === 'function') {
+          syncChannel = new BroadcastChannel('dsh-quick-queue')
+          syncChannel.onmessage = (event) => {
+            if (!event || !event.data || event.data.type !== 'saved') return
+            const cur = store.state.run
+            if (cur && cur.status === 'running') return
+            if (saveTimer || store.state.saving) return
+            loadData()
+          }
+        }
+      } catch (e) { syncChannel = null }
+      try {
+        document.addEventListener('visibilitychange', () => {
+          if (document.visibilityState !== 'visible') return
+          const cur = store.state.run
+          if (cur && cur.status === 'running') return
+          if (saveTimer || store.state.saving) return
+          loadData()
+        })
+      } catch (e) { /* ignore */ }
     }
 
     function scheduleSave() {
@@ -243,6 +302,7 @@ window.__ModuleLoader__.load({
     function flushSave() {
       const data = store.state.data
       if (!data) return
+      const seq = ++saveSeq
       fetch(API, {
         method: 'POST',
         credentials: 'same-origin',
@@ -252,9 +312,14 @@ window.__ModuleLoader__.load({
         .then((res) => res.json())
         .then((payload) => {
           if (!payload || payload.ok !== true) throw new Error((payload && payload.error) || 'save failed')
-          if (!saveTimer) store.set({ saving: false, savedAt: Date.now(), error: null })
+          if (seq !== saveSeq) return
+          store.set({ saving: false, savedAt: Date.now(), error: null })
+          try { if (syncChannel) syncChannel.postMessage({ type: 'saved', at: Date.now() }) } catch (e) { /* ignore */ }
         })
-        .catch((err) => { store.set({ saving: false, error: String((err && err.message) || err) }) })
+        .catch((err) => {
+          if (seq !== saveSeq) return
+          store.set({ saving: false, error: String((err && err.message) || err) })
+        })
     }
 
     function mutate(fn) {
@@ -263,6 +328,16 @@ window.__ModuleLoader__.load({
       const next = JSON.parse(JSON.stringify(cur))
       fn(next)
       store.set({ data: next })
+      scheduleSave()
+    }
+
+    function setRun(run) {
+      store.set({ run: run || null })
+      const cur = store.state.data
+      if (!cur) return
+      const saved = run ? JSON.parse(JSON.stringify(run)) : null
+      if (saved) delete saved.token
+      store.set({ data: Object.assign({}, cur, { run: saved }) })
       scheduleSave()
     }
 
@@ -407,7 +482,7 @@ window.__ModuleLoader__.load({
       if (!batch || batch.items.length === 0) return
       runnerToken += 1
       const token = runnerToken
-      store.set({ run: { token, sessionId, batchId, index: 0, total: batch.items.length, status: 'running', error: null } })
+      setRun({ token, sessionId, batchId, index: 0, total: batch.items.length, status: 'running', error: null })
       runLoop(token, sessionId, batchId)
     }
 
@@ -415,22 +490,41 @@ window.__ModuleLoader__.load({
       const run = store.state.run
       if (!run || run.status !== 'running') return
       runnerToken += 1
-      store.set({ run: Object.assign({}, run, { status: 'paused' }) })
+      setRun(Object.assign({}, run, { status: 'paused' }))
     }
 
-    function resumeRun(sessionId, batchId) {
+    function resumeRun() {
       const run = store.state.run
       if (!run || run.status === 'running' || run.status === 'completed') return
-      if (run.sessionId !== sessionId || run.batchId !== batchId) return
+      const data = store.state.data
+      const batch = data && data.batches.find((b) => b.id === run.batchId)
+      if (!batch) return
       runnerToken += 1
       const token = runnerToken
-      store.set({ run: Object.assign({}, run, { token, status: 'running', error: null }) })
-      runLoop(token, sessionId, batchId)
+      setRun(Object.assign({}, run, { token, status: 'running', error: null, total: batch.items.length }))
+      runLoop(token, run.sessionId, run.batchId)
+    }
+
+    function skipRun() {
+      const run = store.state.run
+      if (!run || run.status === 'running') return
+      const data = store.state.data
+      const batch = data && data.batches.find((b) => b.id === run.batchId)
+      const total = batch ? batch.items.length : run.total
+      const nextIndex = run.index + 1
+      if (nextIndex >= total) {
+        setRun(Object.assign({}, run, { index: nextIndex, total, status: 'completed', error: null }))
+        return
+      }
+      runnerToken += 1
+      const token = runnerToken
+      setRun(Object.assign({}, run, { token, index: nextIndex, total, status: 'running', error: null }))
+      runLoop(token, run.sessionId, run.batchId)
     }
 
     function stopRun() {
       runnerToken += 1
-      store.set({ run: null })
+      setRun(null)
     }
 
     async function runLoop(token, sessionId, batchId) {
@@ -444,12 +538,12 @@ window.__ModuleLoader__.load({
           const batch = data && data.batches.find((b) => b.id === batchId)
           if (!batch) {
             const cur = store.state.run
-            if (cur && cur.token === token) store.set({ run: Object.assign({}, cur, { status: 'error', error: qctx.t('errNoBatch') }) })
+            if (cur && cur.token === token) setRun(Object.assign({}, cur, { status: 'error', error: qctx.t('errNoBatch') }))
             return
           }
           if (run.index >= batch.items.length) {
             const cur = store.state.run
-            if (cur && cur.token === token) store.set({ run: Object.assign({}, cur, { status: 'completed', total: batch.items.length, error: null }) })
+            if (cur && cur.token === token) setRun(Object.assign({}, cur, { status: 'completed', total: batch.items.length, error: null }))
             return
           }
           const item = batch.items[run.index]
@@ -465,21 +559,21 @@ window.__ModuleLoader__.load({
           if (cur && cur.token === token && cur.sessionId === sessionId && cur.batchId === batchId) {
             const nextIndex = cur.index + 1
             if (cur.status === 'paused' && token !== runnerToken) {
-              store.set({ run: Object.assign({}, cur, { index: nextIndex }) })
+              setRun(Object.assign({}, cur, { index: nextIndex }))
               return
             }
             if (!sent.ok) {
-              store.set({ run: Object.assign({}, cur, { status: 'error', error: sent.error }) })
+              setRun(Object.assign({}, cur, { status: 'error', error: sent.error }))
               return
             }
             const afterData = store.state.data
             const afterBatch = afterData && afterData.batches.find((b) => b.id === batchId)
             const totalNow = afterBatch ? afterBatch.items.length : cur.total
             if (nextIndex >= totalNow) {
-              store.set({ run: Object.assign({}, cur, { index: nextIndex, total: totalNow, status: 'completed', error: null }) })
+              setRun(Object.assign({}, cur, { index: nextIndex, total: totalNow, status: 'completed', error: null }))
               return
             }
-            store.set({ run: Object.assign({}, cur, { index: nextIndex, total: totalNow, error: null }) })
+            setRun(Object.assign({}, cur, { index: nextIndex, total: totalNow, error: null }))
           } else {
             if (!sent.ok) return
           }
@@ -498,7 +592,7 @@ window.__ModuleLoader__.load({
       } catch (err) {
         const run = store.state.run
         if (run && run.sessionId === sessionId && run.batchId === batchId && run.status === 'running') {
-          store.set({ run: Object.assign({}, run, { status: 'error', error: describeError(err) }) })
+          setRun(Object.assign({}, run, { status: 'error', error: describeError(err) }))
         }
       } finally {
         hold.release()
@@ -531,6 +625,7 @@ window.__ModuleLoader__.load({
       grip: { filled: false, paths: ['M9 6h.01', 'M15 6h.01', 'M9 12h.01', 'M15 12h.01', 'M9 18h.01', 'M15 18h.01'] },
       chevLeft: { filled: false, paths: ['M14.5 6l-5.5 6 5.5 6'] },
       chevRight: { filled: false, paths: ['M9.5 6l5.5 6-5.5 6'] },
+      skip: { filled: true, paths: ['M5 5h2.4v14H5z', 'M10 5l9 7-9 7z'] },
     }
 
     function Ico(props) {
@@ -582,6 +677,8 @@ window.__ModuleLoader__.load({
 .dqs-bar .dqs-chip { padding:0 9px; }
 .dqs-bar .dqs-chip-ico { color: var(--dsw-alias-label-secondary); }
 .dqs-bar .dqs-chip:hover .dqs-chip-ico { color: var(--dsw-alias-label-primary); }
+.dqs-bar .dqs-chip-ok { color: var(--dsw-alias-state-success-primary); }
+.dqs-bar .dqs-chip-ok .dqs-chip-ico { color: var(--dsw-alias-state-success-primary); }
 .dqs-chip-ico { display:inline-flex; align-items:center; justify-content:center; width:14px; height:14px; font-size:12px; line-height:1; }
 .dqs-label { display:inline-block; max-width:140px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 .dqs-ico { display:inline-flex; align-items:center; justify-content:center; flex:0 0 auto; }
@@ -758,7 +855,9 @@ window.__ModuleLoader__.load({
       const [menu, setMenu] = useState(null)
       const [err, setErr] = useState(null)
       const [dragPos, setDragPos] = useState(null)
+      const [okKey, setOkKey] = useState(null)
       const errTimer = useRef(null)
+      const okTimer = useRef(null)
       const moreRef = useRef(null)
       const batchRef = useRef(null)
       const barRef = useRef(null)
@@ -770,7 +869,15 @@ window.__ModuleLoader__.load({
         setErr(text || '')
         errTimer.current = setTimeout(() => setErr(null), 6000)
       }, [])
-      useEffect(() => () => { if (errTimer.current) clearTimeout(errTimer.current) }, [])
+      const flashOk = useCallback((key) => {
+        setOkKey(key)
+        if (okTimer.current) clearTimeout(okTimer.current)
+        okTimer.current = setTimeout(() => { setOkKey(null); okTimer.current = null }, 1400)
+      }, [])
+      useEffect(() => () => {
+        if (errTimer.current) clearTimeout(errTimer.current)
+        if (okTimer.current) clearTimeout(okTimer.current)
+      }, [])
 
       const settings = data ? data.settings : null
 
@@ -792,11 +899,25 @@ window.__ModuleLoader__.load({
         if (clamped.x !== Math.round(settings.drag.x) || clamped.y !== Math.round(settings.drag.y)) {
           mutate((d) => { d.settings.drag = clamped })
         }
-      })
+      }, [settings])
+
+      useEffect(() => {
+        function onResize() {
+          const cur = store.state.data
+          if (!cur || !cur.settings || !cur.settings.drag || dragInfo.current) return
+          const clamped = clampPos(cur.settings.drag)
+          if (clamped.x !== Math.round(cur.settings.drag.x) || clamped.y !== Math.round(cur.settings.drag.y)) {
+            mutate((d) => { d.settings.drag = clamped })
+          }
+        }
+        window.addEventListener('resize', onResize)
+        return () => window.removeEventListener('resize', onResize)
+      }, [clampPos])
 
       if (!loaded || !data || !settings || settings.placement !== placement) return null
 
-      const myRun = run && run.sessionId === sessionId ? run : null
+      /* The queue is global: show and control it from whichever conversation is open. */
+      const myRun = run
       const activeBatch = data.batches.find((b) => b.id === settings.activeBatchId) || data.batches[0] || null
       const runBatch = myRun ? (data.batches.find((b) => b.id === myRun.batchId) || null) : null
 
@@ -811,7 +932,8 @@ window.__ModuleLoader__.load({
         clearArmed()
         const mode = snippet.mode === 'queue' || snippet.mode === 'steer' ? snippet.mode : settings.sendMode
         sendText(sessionId, snippet.content, mode).then((result) => {
-          if (!result.ok) flashErr((result.error || t('errSend')))
+          if (result.ok) flashOk(key)
+          else flashErr((result.error || t('errSend')))
         })
       }
 
@@ -870,8 +992,9 @@ window.__ModuleLoader__.load({
         window.addEventListener('pointercancel', onEnd)
       }
 
-      const visible = data.snippets.slice(0, settings.maxVisible)
-      const overflow = data.snippets.slice(settings.maxVisible)
+      const scoped = scopedSnippets(data)
+      const visible = scoped.slice(0, settings.maxVisible)
+      const overflow = scoped.slice(settings.maxVisible)
       const compact = settings.density === 'compact'
       const barClass = 'dqs-bar' + (compact ? ' dqs-bar-compact dqs-compact' : '')
 
@@ -879,12 +1002,16 @@ window.__ModuleLoader__.load({
       if (myRun) {
         const runName = runBatch ? runBatch.name : t('batches')
         const status = myRun.status === 'running' ? t('running') : myRun.status === 'paused' ? t('paused') : myRun.status === 'error' ? t('error') : t('done')
-        batchBlock.push(h('span', { key: 'status', className: 'dqs-run-status' }, runName + ' · ' + status + (myRun.total > 0 ? ' ' + myRun.index + '/' + myRun.total : '')))
+        const scopeHint = myRun.sessionId !== sessionId ? t('runInOther') + ' · ' : ''
+        batchBlock.push(h('span', { key: 'status', className: 'dqs-run-status' }, scopeHint + runName + ' · ' + status + (myRun.total > 0 ? ' ' + myRun.index + '/' + myRun.total : '')))
         if (myRun.status === 'running') {
           batchBlock.push(h(Btn, { key: 'pause', icon: true, title: t('pause'), onClick: () => pauseRun() }, h(Ico, { name: 'pause' })))
         }
         if (myRun.status === 'paused' || myRun.status === 'error') {
-          batchBlock.push(h(Btn, { key: 'resume', icon: true, title: t('resume'), onClick: () => resumeRun(sessionId, myRun.batchId) }, h(Ico, { name: 'play' })))
+          batchBlock.push(h(Btn, { key: 'resume', icon: true, title: t('resume'), onClick: () => resumeRun() }, h(Ico, { name: 'play' })))
+          if (myRun.index < myRun.total) {
+            batchBlock.push(h(Btn, { key: 'skip', icon: true, title: t('skip'), onClick: () => skipRun() }, h(Ico, { name: 'skip' })))
+          }
         }
         batchBlock.push(h(Btn, { key: 'stop', icon: true, title: t('stop'), onClick: () => stopRun() }, h(Ico, { name: 'x' })))
         if (myRun.status === 'error' && myRun.error) {
@@ -937,9 +1064,10 @@ window.__ModuleLoader__.load({
             visible.map((s) => {
               const key = 'snip:' + s.id
               const isArmed = armed === key
+              const ok = okKey === key
               const title = s.label + (s.action === 'fill' ? ' · ' + t('fill') : '') + (isArmed ? ' · ' + t('confirmSend') : '') + '\n' + s.content.slice(0, 160)
-              return h(Btn, { key: s.id, className: 'dqs-chip', title, armed: isArmed, onClick: () => { setMenu(null); trigger(s) } },
-                s.icon ? h('span', { className: 'dqs-chip-ico' }, s.icon) : null,
+              return h(Btn, { key: s.id, className: 'dqs-chip' + (ok ? ' dqs-chip-ok' : ''), title, armed: isArmed, onClick: () => { setMenu(null); trigger(s) } },
+                ok ? h('span', { className: 'dqs-chip-ico' }, h(Ico, { name: 'check' })) : (s.icon ? h('span', { className: 'dqs-chip-ico' }, s.icon) : null),
                 (settings.showLabels || !s.icon) ? h('span', { className: 'dqs-label' }, isArmed ? t('confirmSend') : s.label) : null)
             }),
             overflow.length > 0 ? h('span', { ref: moreRef, style: { display: 'inline-flex' } },
@@ -1002,7 +1130,7 @@ window.__ModuleLoader__.load({
       const settings = data ? data.settings : null
       if (!loaded || !data || !settings || settings.placement !== placement) return null
 
-      const myRun = run && run.sessionId === sessionId ? run : null
+      const myRun = run
       const activeBatch = data.batches.find((b) => b.id === settings.activeBatchId) || data.batches[0] || null
       const runBatch = myRun ? (data.batches.find((b) => b.id === myRun.batchId) || null) : null
 
@@ -1033,7 +1161,7 @@ window.__ModuleLoader__.load({
         startRun(sessionId, batch.id)
       }
 
-      const rows = data.snippets.map((s) => {
+      const rows = scopedSnippets(data).map((s) => {
         const isArmed = armed === 'snip:' + s.id
         return h('button', { key: s.id, type: 'button', className: 'dqs-menu-item', onClick: () => clickSnippet(s) },
           h('span', { className: 'dqs-chip-ico' }, s.icon || s.label.slice(0, 1)),
@@ -1045,13 +1173,17 @@ window.__ModuleLoader__.load({
       if (myRun) {
         const runName = runBatch ? runBatch.name : t('batches')
         const status = myRun.status === 'running' ? t('running') : myRun.status === 'paused' ? t('paused') : myRun.status === 'error' ? t('error') : t('done')
+        const scopeHint = myRun.sessionId !== sessionId ? t('runInOther') + ' · ' : ''
         batchRows.push(h('div', { key: 'status', className: 'dqs-run-row', style: { padding: '4px 8px' } },
-          h('span', { className: 'dqs-run-status' }, runName + ' · ' + status + (myRun.total > 0 ? ' ' + myRun.index + '/' + myRun.total : ''))))
+          h('span', { className: 'dqs-run-status' }, scopeHint + runName + ' · ' + status + (myRun.total > 0 ? ' ' + myRun.index + '/' + myRun.total : ''))))
         if (myRun.status === 'running') {
           batchRows.push(h('button', { key: 'pause', type: 'button', className: 'dqs-menu-item', onClick: () => pauseRun() }, h(Ico, { name: 'pause' }), h('span', null, t('pause'))))
         }
         if (myRun.status === 'paused' || myRun.status === 'error') {
-          batchRows.push(h('button', { key: 'resume', type: 'button', className: 'dqs-menu-item', onClick: () => resumeRun(sessionId, myRun.batchId) }, h(Ico, { name: 'play' }), h('span', null, t('resume'))))
+          batchRows.push(h('button', { key: 'resume', type: 'button', className: 'dqs-menu-item', onClick: () => resumeRun() }, h(Ico, { name: 'play' }), h('span', null, t('resume'))))
+          if (myRun.index < myRun.total) {
+            batchRows.push(h('button', { key: 'skip', type: 'button', className: 'dqs-menu-item', onClick: () => skipRun() }, h(Ico, { name: 'skip' }), h('span', null, t('skip'))))
+          }
         }
         batchRows.push(h('button', { key: 'stop', type: 'button', className: 'dqs-menu-item', onClick: () => { close(); stopRun() } }, h(Ico, { name: 'stop' }), h('span', null, t('stop'))))
         if (myRun.status === 'error' && myRun.error) {
@@ -1094,19 +1226,44 @@ window.__ModuleLoader__.load({
       const modal = useApp((s) => s.modal)
       const [tab, setTab] = useState((modal && modal.tab) || 'snippets')
       const [armed, armKey, clearArmed] = useArmed(3000)
+      const modalRef = useRef(null)
+      useEffect(() => {
+        const el = modalRef.current
+        if (!el) return
+        try {
+          const first = el.querySelector('input:not([disabled]), textarea:not([disabled]), select:not([disabled]), button:not([disabled])')
+          if (first) first.focus()
+          else el.focus()
+        } catch (e) { /* ignore */ }
+        function onKey(e) {
+          if (e.key === 'Escape') { e.preventDefault(); closeModal(); return }
+          if (e.key !== 'Tab') return
+          const nodes = el.querySelectorAll('button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])')
+          const list = Array.prototype.filter.call(nodes, (n) => n.offsetParent !== null)
+          if (list.length === 0) { e.preventDefault(); return }
+          const firstEl = list[0]
+          const lastEl = list[list.length - 1]
+          const active = document.activeElement
+          if (e.shiftKey && (active === firstEl || !el.contains(active))) { e.preventDefault(); lastEl.focus() }
+          else if (!e.shiftKey && (active === lastEl || !el.contains(active))) { e.preventDefault(); firstEl.focus() }
+        }
+        document.addEventListener('keydown', onKey, true)
+        return () => document.removeEventListener('keydown', onKey, true)
+      }, [])
       if (!data) return null
       const tabs = [['snippets', t('snippets')], ['batches', t('batches')], ['settings', t('settings')]]
       return h('div', { className: 'dqs-overlay', onMouseDown: (e) => { if (e.target === e.currentTarget) closeModal() } },
-        h('div', { className: 'dqs-modal', role: 'dialog', 'aria-modal': 'true', 'aria-label': t('modalTitle') },
+        h('div', { className: 'dqs-modal', role: 'dialog', 'aria-modal': 'true', 'aria-labelledby': 'dqs-modal-title', tabIndex: -1, ref: modalRef },
           h('div', { className: 'dqs-modal-head' },
-            h('div', { className: 'dqs-modal-title' }, h(Ico, { name: 'bolt', size: 18 }), h('span', null, t('modalTitle'))),
-            h('div', { className: 'dqs-tabs' },
+            h('div', { className: 'dqs-modal-title' }, h(Ico, { name: 'bolt', size: 18 }), h('span', { id: 'dqs-modal-title' }, t('modalTitle'))),
+            h('div', { className: 'dqs-tabs', role: 'tablist' },
               tabs.map(([id, label]) => h('button', {
                 key: id, type: 'button', className: 'dqs-tab' + (tab === id ? ' dqs-tab-active' : ''),
+                role: 'tab', 'aria-selected': tab === id ? 'true' : 'false',
                 onClick: () => { setTab(id); clearArmed() },
               }, label))),
             h(Btn, { icon: true, ghost: true, title: t('close'), onClick: closeModal }, h(Ico, { name: 'x' }))),
-          h('div', { className: 'dqs-modal-body' },
+          h('div', { className: 'dqs-modal-body', role: 'tabpanel' },
             tab === 'snippets' ? h(SnippetsTab, { t, data, mutate, armed, armKey, clearArmed }) : null,
             tab === 'batches' ? h(BatchesTab, { t, data, mutate, sessionId, armed, armKey, clearArmed }) : null,
             tab === 'settings' ? h(SettingsTab, { t, data, mutate }) : null),
@@ -1239,7 +1396,6 @@ window.__ModuleLoader__.load({
       const armKey = props.armKey
       const clearArmed = props.clearArmed
       const run = useApp((s) => s.run)
-      const myRun = run && run.sessionId === sessionId ? run : null
       const batchList = data.batches
       const [selectedId, setSelectedId] = useState(() => {
         const st = store.get().data
@@ -1253,7 +1409,7 @@ window.__ModuleLoader__.load({
       const [fromSnippet, setFromSnippet] = useState('')
 
       const batch = batchList.find((b) => b.id === selectedId) || batchList[0] || null
-      const batchRun = myRun && batch && myRun.batchId === batch.id ? myRun : null
+      const batchRun = run && batch && run.batchId === batch.id ? run : null
 
       function createBatch() {
         const id = uid('b')
@@ -1401,7 +1557,8 @@ window.__ModuleLoader__.load({
                         h('span', { className: 'dqs-run-status' },
                           (batch.name || t('batches')) + ' · ' + (batchRun.status === 'running' ? t('running') : batchRun.status === 'paused' ? t('paused') : batchRun.status === 'error' ? t('error') : t('done')) + ' ' + batchRun.index + '/' + batchRun.total),
                         batchRun.status === 'running' ? h(Btn, { icon: true, title: t('pause'), onClick: () => pauseRun() }, h(Ico, { name: 'pause' })) : null,
-                        (batchRun.status === 'paused' || batchRun.status === 'error') ? h(Btn, { icon: true, title: t('resume'), onClick: () => resumeRun(sessionId, batchRun.batchId) }, h(Ico, { name: 'play' })) : null,
+                        (batchRun.status === 'paused' || batchRun.status === 'error') ? h(Btn, { icon: true, title: t('resume'), onClick: () => resumeRun() }, h(Ico, { name: 'play' })) : null,
+                        (batchRun.status === 'paused' || batchRun.status === 'error') && batchRun.index < batchRun.total ? h(Btn, { icon: true, title: t('skip'), onClick: () => skipRun() }, h(Ico, { name: 'skip' })) : null,
                         h(Btn, { icon: true, title: t('stop'), onClick: () => stopRun() }, h(Ico, { name: 'x' })),
                         batchRun.status === 'error' && batchRun.error ? h('span', { className: 'dqs-error', title: batchRun.error }, batchRun.error) : null)
                     : h('div', { className: 'dqs-run-row' },
@@ -1420,6 +1577,9 @@ window.__ModuleLoader__.load({
       const data = props.data
       const mutate = props.mutate
       const s = data.settings
+      const groups = []
+      for (const sn of data.snippets) { if (sn.group && groups.indexOf(sn.group) < 0) groups.push(sn.group) }
+      const curFilter = s.groupFilter !== 'all' && groups.indexOf(s.groupFilter) >= 0 ? s.groupFilter : 'all'
       function set(key, value) { mutate((d) => { d.settings[key] = value }) }
       return h('div', { className: 'dqs-tabpane' },
         h('div', { className: 'dqs-settings-grid' },
@@ -1427,6 +1587,9 @@ window.__ModuleLoader__.load({
             h('option', { value: 'dock' }, t('placementDock')),
             h('option', { value: 'bottom' }, t('placementBottom')),
             h('option', { value: 'right' }, t('placementRight')))),
+          h(Field, { label: t('groupFilter') }, h('select', { className: 'dqs-select', value: curFilter, onChange: (e) => set('groupFilter', e.target.value) },
+            h('option', { value: 'all' }, t('allGroups')),
+            groups.map((g) => h('option', { key: g, value: g }, g)))),
           h(Field, { label: t('density') }, h('select', { className: 'dqs-select', value: s.density, onChange: (e) => set('density', e.target.value) },
             h('option', { value: 'comfy' }, t('densityComfy')),
             h('option', { value: 'compact' }, t('densityCompact')))),
@@ -1469,6 +1632,7 @@ window.__ModuleLoader__.load({
         if (!loadStarted) {
           loadStarted = true
           loadData()
+          initSync()
         }
         const placements = [
           ['conversation.input.dock', 'dock', 150],

@@ -1,6 +1,6 @@
 {
   "name": "dsh-quick-queue",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Click-to-send quick buttons and a sequential task queue for DeepSeek Harness.",
   "license": "MIT",
   "author": "cscschenshan",
@@ -21,6 +21,12 @@
   "bugs": {
     "url": "https://github.com/cscschenshan/dsh-quick-queue/issues"
   },
+  "engines": {
+    "dsh": ">=0.3.0-rc.0"
+  },
+  "scripts": {
+    "test": "node test/smoke.cjs"
+  },
   "exports": {
     ".": "./index.js",
     "./client": "./client.js",
@@ -34,6 +40,7 @@
     "locale/*.json",
     "docs",
     "icon.svg",
+    "icon.png",
     "screenshots.json"
   ],
   "dsh": {

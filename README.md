@@ -1,51 +1,106 @@
-# dsh-quick-queue — 快捷发送 + 任务队列
+# dsh-quick-queue — Quick Send Buttons + Task Queue
 
-在输入框旁加一排可点击的**快捷短语按钮**和一个**按顺序执行的任务队列**。
-点一下按钮就把内容发出去；点「播放」则把队列里的任务逐条发出去，每条都等上一次回答结束再发下一条。
+A [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) plugin that adds a row of clickable
+**quick-reply buttons** and an ordered **task queue** next to the conversation composer.
+Click a button to send text in one click; click ▶ on a queue and the plugin sends each task in
+order, waiting for the previous answer to finish before sending the next one.
 
-## 用法
+![Quick bar above the composer](docs/screenshots/bar.png)
 
-- 快捷条出现在会话输入框上方（默认 `dock` 位置）。左侧六点手柄可**拖动**：按住拖动后快捷条变成浮在窗口上的浮动条（`position:fixed`，经宿主 Portal 渲染），松手自动保存位置并限制在窗口内；**双击手柄**回到输入框旁原位。
-- 最右侧 **‹** 按钮可**折叠**：折叠后只剩一个小胶囊（[手柄][⚡ ›]），点 ⚡ 重新展开；队列运行/暂停/出错时折叠胶囊里会显示状态圆点。折叠状态与浮动位置都会持久化到 `state.json`。
-- 其余按钮：**管理**（打开弹窗）、**再点一次确认**（全局确认发送）、**停止队列**。
-- 点击短语按钮：
-  - `发送` 类短语：直接发送（全局/单项开启确认时，第一次点击只是「预备」，3 秒内再点一次才发出）。
-  - `填草稿` 类短语：把内容填进输入框，不发送。
-- 弹窗里三个标签页：
-  - **短语**：增删改短语（内容、标签、图标、分组、动作、确认、发送模式 queue/steer）。
-  - **队列**：管理多个批次，每批可放多条任务（字符串或 `{id,text}` 明细）；点「播放」后由插件驱动逐条执行，可暂停/继续/停止；每条都等上一轮回答结束、会话空闲再发；超时 30 分钟。
-  - **设置**：显示位置（`dock` 输入框上方 / `bottom` 输入框下方 / `right` 输入框右侧小工具区）、密度（舒适/紧凑）、是否显示文字标签、最多显示数量、全局确认、默认发送模式；浮动过的话还有**重置位置**按钮。
-- 数据保存在 `%DSH_HOME%\dsh-quick-queue\state.json`（`DSH_HOME` 未设时 `~/.dsh` 下）；Host 半通过 `GET/POST /dsh-quick-queue/state` 提供读写（同一页面 fetch 自动带认证）。
+![Queue in action](docs/screenshots/demo.gif)
 
-## 安装
+## Features
 
-从 GitHub 源码安装：
+- **Click-to-send snippets** — one click sends the text; or "fill draft" inserts it into the
+  composer without sending. Each snippet has its own label, icon, group, action, optional
+  confirmation and send mode (queue = wait for the current turn, steer = interrupt it).
+- **Ordered task queue** — group tasks into batches, then let the plugin drive them one by one
+  through the real session: send → wait for the answer to finish → send the next. Pause, resume,
+  skip the current step or stop at any time. The runner lives in the client, so the queue keeps
+  running while you switch sessions or tabs.
+- **Draggable & collapsible bar** — drag the six-dot grip to float the bar anywhere on the
+  window (position is clamped and persisted; double-click the grip to reset). Collapse it to a
+  small ⚡ pill; the pill shows a status dot while a queue is running.
+- **Three placements** — above the composer (dock, default), below it, or as compact buttons in
+  the composer's right-side action area. Switch in Settings.
+- **Settings** — density, text labels, max visible buttons, global send confirmation, default
+  send mode, group filter, drag position reset.
+- **Multi-tab sync** — settings and queue state live in `state.json` served by the plugin's host
+  route; another tab saving changes refreshes this tab (BroadcastChannel + visibility change).
+- **Accessible modal** — keyboard focus trap, Escape to close, ARIA dialog/tab roles.
+- **Safe by default** — the queue never sends while the session is busy with a pending
+  submission or inbox item; every wait has a 30-minute ceiling and is cancelled by stop/pause.
+- Full English and Chinese UI (follows the DSH locale).
+
+## Screenshots
+
+| Queue manager | Settings |
+| --- | --- |
+| ![Queue manager](docs/screenshots/queue.png) | ![Settings](docs/screenshots/settings.png) |
+
+## Install
+
+From GitHub:
 
 ```bash
 dsh plugin --profile desktop add github:cscschenshan/dsh-quick-queue
 ```
 
-或从本机目录安装（开发用，把路径换成实际目录）：
+From the prebuilt release tarball (see [Releases](https://github.com/cscschenshan/dsh-quick-queue/releases)):
+
+```bash
+dsh plugin --profile desktop add https://github.com/cscschenshan/dsh-quick-queue/releases/latest/download/dsh-quick-queue.tgz
+```
+
+From a local checkout (development):
 
 ```bash
 dsh plugin --profile desktop add D:\dsh默认工作区\dsh-quick-queue
 ```
 
-装完刷新页面或重启 DSH 即可看到按钮；卸载用 `dsh plugin --profile desktop remove dsh-quick-queue`。
+After installing, refresh the page or restart DSH. Uninstall with
+`dsh plugin --profile desktop remove dsh-quick-queue`.
 
-## 文件
+## Data & routes
 
-- `package.json` / `cordis.patch.yml` — bundle 声明（`dsh.bundle.patch`、`dsh.client`）。
-- `index.js` — Host 半：注册 `/dsh-quick-queue` 路由并读写 `state.json`（原子写：临时文件 + rename）。
-- `client.js` — Client 半：`window.__ModuleLoader__.load({id:'dsh-quick-queue', factory})`，inject `slots` / `sessions` / `locale`，注册 3 个 slot 条目与一套样式、中英文 locale。
-- `locale/*.json`、`icon.svg`、`docs/DETAIL.md`、`docs/preview.svg` — 插件详情页素材。
+- State is stored at `%DSH_HOME%\dsh-quick-queue\state.json` (`~/.dsh` when `DSH_HOME` is unset),
+  written atomically (temp file + rename).
+- The host half serves `GET`/`POST /dsh-quick-queue/state`; the same-page client `fetch` carries
+  the DSH session authentication automatically.
 
-## 说明
+## How the queue runs
 
-- 队列是插件侧驱动的（不是把多条任务一次性塞进宿主队列）：每次只发一条，等回答完成再发下一条；暂停/继续通过令牌控制进行中的等待；停止会让当前等待失效并清空运行态。
-- 队列运行期间会 `sessions.retain(sessionId, {source:'dsh-quick-queue'})` 保留会话，切走页面也会继续跑；结束或停止后释放。
-- 发送走 `session.beginSubmission({mode, text, attachments: []})` + `session.prompt([...], mode, undefined, submission.requestId)`；失败会 `abandon()`。
+- The queue is plugin-driven rather than pushing all tasks into the host queue: it sends one
+  task at a time through `session.beginSubmission(...)` + `session.prompt(..., 'queue', ..., requestId)`
+  and waits until the session is idle before the next one.
+- Pause/resume/stop use a runner token: pausing invalidates the current wait and records the
+  position; resuming starts a new runner from there; skip advances past the pending item.
+- While a queue is running the plugin retains the session with
+  `sessions.retain(sessionId, { source: 'dsh-quick-queue' })` so switching away from the
+  conversation does not tear the runner down.
 
-## 许可
+## Files
 
-MIT，见 [LICENSE](LICENSE)。
+- `package.json` / `cordis.patch.yml` — bundle manifest (`dsh.bundle.patch`, `dsh.client`).
+- `index.js` — host half: registers the `/dsh-quick-queue` route and reads/writes `state.json`.
+- `client.js` — client half: `window.__ModuleLoader__.load({ id: 'dsh-quick-queue', factory })`;
+  injects `slots`, `sessions`, `locale`; registers three slot entries, styles and zh/en locale.
+- `locale/*.json`, `icon.svg`, `icon.png`, `docs/DETAIL.md`, `docs/preview.svg` — storefront assets.
+- `screenshots.json` — screenshots declared for plugin storefronts.
+- `test/smoke.cjs` — offline smoke tests (no dependencies; plain Node).
+
+## Development
+
+```bash
+node --check client.js
+node --check index.js
+node test/smoke.cjs
+```
+
+The smoke test loads `client.js` in a small VM sandbox with stub React/slots/session/document
+objects and covers slot registration, locale, server state loading, group filtering, click-to-send,
+queue execution and pause/skip/resume, collapse persistence and modal behaviour.
+
+## License
+
+MIT — see [LICENSE](LICENSE).
