@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Quick Send",
+    "description": "Adds a click-to-send quick button bar and a sequential task queue beside the conversation composer. Customize the phrases, the bar layout and position, and press Play to send queued tasks one after another, each waiting for the previous answer to finish.",
+    "detail": "docs/DETAIL.md"
+  }
+}
